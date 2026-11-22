@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+- **1D/3D/`f64` block coders, reversible mode, `.zfp` headers and 2D field helpers.** Added 1D
+  `f32` (`Block1d`), 3D `f32` (`Block3d`) and 2D `f64` (`BlockDouble`) block encoders and
+  decoders, lossless `Settings::reversible()` mode, `.zfp` stream header reading and writing
+  (`Header`, `ScalarType`), and strided whole-field `compress_field_2d` /
+  `decompress_field_2d` with `fwd_pad` boundary extrapolation.
+
+- **`#![no_std]`, zero-copy `BitReader` and fallible APIs.** The crate is now `#![no_std]`
+  (using `core` and `alloc` only), and adds `BitReader<'a>` for zero-allocation decoding,
+  `compress_into`, `decompress_into`, `try_decompress` and `checked_max_stream_len`.
+
+- **SWAR bit-plane coding and `BitStream` fixes.** Replaced scalar bit-plane loops with SWAR
+  16×32 bit-matrix transposes and `trailing_zeros` run coding, fixed `Settings::compress`
+  over-allocating 4× capacity (`blocks.len() * 4` words instead of bytes), removed eager
+  zero-padding in `BitStream::from_bytes`, and guarded `BitStream` seek/flush/position edge
+  cases against panics.
+
+- Output for 2D `f32` lossy modes is unchanged, checked against zfp 1.0.1 on 40,000 streams
+  (768,433 blocks).
+
 ## 0.2.1
 
 - **Stricter lints, enforced in CI.** `Cargo.toml` turns on clippy's pedantic group for every

@@ -1,7 +1,7 @@
 [package]
 name = "zfp_nrp"
 description = "ZFP block and field compression (1D/2D/3D f32, 2D f64, reversible and headers) in pure, safe Rust, bit-identical to zfp."
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license = "BSD-3-Clause"
