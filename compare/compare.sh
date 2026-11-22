@@ -19,7 +19,7 @@ seeds=${3:-3}
 dumps=${4:-zfp}
 tmp=${TMPDIR:-/tmp}/zfp_nrp-compare
 mkdir -p "$tmp" || exit 2
-if ! [ -f "$source/include/zfp.h" ] && [ -f "$source/src/zfp.c" ]; then
+if [ ! -f "$source/include/zfp.h" ] || [ ! -f "$source/src/zfp.c" ]; then
     echo "$source does not look like checkout of zfp" >&2
     exit 2
 fi

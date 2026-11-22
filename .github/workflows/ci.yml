@@ -25,10 +25,12 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --release --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
       - name: Documentation
         run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
-      - name: Tests
+      - name: Tests (debug)
+        run: cargo test
+      - name: Tests (release)
         run: cargo test --release
