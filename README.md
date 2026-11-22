@@ -26,7 +26,7 @@ exactly the bits zfp writes.
 
 ```toml
 [dependencies]
-zfp_nrp = "0.2"
+zfp_nrp = "0.3"
 ```
 
 ## Quick start
