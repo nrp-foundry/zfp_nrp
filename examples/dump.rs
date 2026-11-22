@@ -20,7 +20,6 @@ fn main() {
         eprintln!("usage: dump <what> <seed> <count>   (see the top of dump.rs)");
         std::process::exit(2);
     };
-    let _ = seed;
     if what.as_str() == "zfp" {
         print!("{}", made_up::zfp(seed, count));
     } else {
