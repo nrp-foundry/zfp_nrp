@@ -1,24 +1,26 @@
-//! Block coders for `f32` (1D, 2D, 3D) and `f64` (2D), in both lossy and reversible modes,
-//! plus `fwd_pad` boundary extrapolation for partial 2D blocks.
+//! Block coders for `f32` (1D, 2D, 3D, 4D), `f64` (1D, 2D, 3D), `i32` (1D, 2D, 3D), and
+//! `i64` (2D), in both lossy and reversible modes, plus `fwd_pad` boundary extrapolation for
+//! partial 2D and 3D blocks.
 
 use crate::bitstream::{BitRead, BitWrite};
 use crate::{
-    BLOCK_1D_LEN, BLOCK_3D_LEN, BLOCK_LEN, Block, Block1d, Block3d, BlockDouble, Settings,
-    power_of_two, power_of_two_f64, x86_f32_to_i32, x86_f64_to_i64,
+    BLOCK_1D_LEN, BLOCK_3D_LEN, BLOCK_4D_LEN, BLOCK_LEN, Block, Block1d, Block3d, Block4d,
+    BlockDouble, BlockDouble1d, BlockDouble3d, BlockInt1d, BlockInt2d, BlockInt3d, BlockLong2d,
+    Settings, power_of_two, power_of_two_f64, x86_f32_to_i32, x86_f64_to_i64,
 };
 
 /// Bits of an `f32` exponent, and its bias.
 const EXPONENT_BITS_F32: u32 = 8;
 const EXPONENT_BIAS_F32: i32 = 127;
-const INT_PRECISION_F32: u32 = 32;
-const PBITS_F32: u32 = 5;
+const INT_PRECISION_32: u32 = 32;
+const PBITS_32: u32 = 5;
 const NEGABINARY_MASK_32: u32 = 0xaaaa_aaaa;
 
 /// Bits of an `f64` exponent, and its bias.
 const EXPONENT_BITS_F64: u32 = 11;
 const EXPONENT_BIAS_F64: i32 = 1023;
-const INT_PRECISION_F64: u32 = 64;
-const PBITS_F64: u32 = 6;
+const INT_PRECISION_64: u32 = 64;
+const PBITS_64: u32 = 6;
 const NEGABINARY_MASK_64: u64 = 0xaaaa_aaaa_aaaa_aaaa;
 
 /// 1D sequency permutation (`perm_1`).
@@ -31,6 +33,11 @@ const SEQUENCY_ORDER_2D: [usize; BLOCK_LEN] =
 /// 3D sequency permutation (`perm_3`): by `i + j + k`, then `i² + j² + k²`, then `(i, j, k)`
 /// descending, matching `src/share/perm.c` in zfp.
 const SEQUENCY_ORDER_3D: [usize; BLOCK_3D_LEN] = build_sequency_order_3d();
+
+/// 4D sequency permutation (`perm_4`): ordered by total degree `i + j + k + l`, then
+/// partition energy (`i² + j² + k² + l²`, `i³ + j³ + k³ + l³`), then `(i, j, k, l)`
+/// descending, matching `src/share/perm.c` in zfp.
+pub(crate) const PERM_4D: [usize; BLOCK_4D_LEN] = build_sequency_order_4d();
 
 const fn build_sequency_order_3d() -> [usize; BLOCK_3D_LEN] {
     let mut keys = [0u32; BLOCK_3D_LEN];
@@ -65,8 +72,47 @@ const fn build_sequency_order_3d() -> [usize; BLOCK_3D_LEN] {
     order
 }
 
+const fn build_sequency_order_4d() -> [usize; BLOCK_4D_LEN] {
+    let mut keys = [0u64; BLOCK_4D_LEN];
+    let mut order = [0usize; BLOCK_4D_LEN];
+    let mut idx = 0;
+    while idx < BLOCK_4D_LEN {
+        let i = (idx & 3) as u64;
+        let j = ((idx >> 2) & 3) as u64;
+        let k = ((idx >> 4) & 3) as u64;
+        let l = ((idx >> 6) & 3) as u64;
+        let sum = i + j + k + l;
+        let norm2 = i * i + j * j + k * k + l * l;
+        let norm3 = i * i * i + j * j * j + k * k * k + l * l * l;
+        keys[idx] = (sum << 32)
+            | (norm2 << 24)
+            | (norm3 << 16)
+            | ((3 - i) << 6)
+            | ((3 - j) << 4)
+            | ((3 - k) << 2)
+            | (3 - l);
+        order[idx] = idx;
+        idx += 1;
+    }
+    let mut a = 1;
+    while a < BLOCK_4D_LEN {
+        let key = keys[a];
+        let val = order[a];
+        let mut b = a;
+        while b > 0 && keys[b - 1] > key {
+            keys[b] = keys[b - 1];
+            order[b] = order[b - 1];
+            b -= 1;
+        }
+        keys[b] = key;
+        order[b] = val;
+        a += 1;
+    }
+    order
+}
+
 // ============================================================================
-// Public-crate entry points for 1D, 2D, 3D f32 and 2D f64
+// Public-crate entry points for f32 (1D-4D), f64 (1D-3D), i32 (1D-3D), i64 (2D)
 // ============================================================================
 
 /// Codes a 2D `f32` block into `stream` and returns the bits written.
@@ -87,7 +133,6 @@ pub(crate) fn encode_block<W: BitWrite>(settings: &Settings, stream: &mut W, blo
         2,
         &SEQUENCY_ORDER_2D,
         forward_transform_2d_i32,
-        true,
     )
 }
 
@@ -113,7 +158,6 @@ pub(crate) fn decode_block<R: BitRead>(
         2,
         &SEQUENCY_ORDER_2D,
         inverse_transform_2d_i32,
-        true,
     )
 }
 
@@ -139,7 +183,6 @@ pub(crate) fn encode_block_1d<W: BitWrite>(
         1,
         &SEQUENCY_ORDER_1D,
         forward_transform_1d_i32,
-        false,
     )
 }
 
@@ -165,7 +208,6 @@ pub(crate) fn decode_block_1d<R: BitRead>(
         1,
         &SEQUENCY_ORDER_1D,
         inverse_transform_1d_i32,
-        false,
     )
 }
 
@@ -191,7 +233,6 @@ pub(crate) fn encode_block_3d<W: BitWrite>(
         3,
         &SEQUENCY_ORDER_3D,
         forward_transform_3d_i32,
-        false,
     )
 }
 
@@ -217,7 +258,80 @@ pub(crate) fn decode_block_3d<R: BitRead>(
         3,
         &SEQUENCY_ORDER_3D,
         inverse_transform_3d_i32,
-        false,
+    )
+}
+
+/// Codes a 4D `f32` block (`zfp_encode_block_float_4`) and returns the bits written.
+pub(crate) fn encode_block_4d<W: BitWrite>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &Block4d,
+) -> u32 {
+    if settings.is_reversible() {
+        return encode_block_reversible_f32_4d(settings, stream, block);
+    }
+    encode_block_lossy_f32_4d(settings, stream, block)
+}
+
+/// Decodes a 4D `f32` block (`zfp_decode_block_float_4`) and returns the bits read.
+pub(crate) fn decode_block_4d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut Block4d,
+) -> u32 {
+    if settings.is_reversible() {
+        return decode_block_reversible_f32_4d(settings, stream, block);
+    }
+    decode_block_lossy_f32_4d(settings, stream, block)
+}
+
+/// Codes a 1D `f64` block (`zfp_encode_block_double_1`) and returns the bits written.
+pub(crate) fn encode_block_f64_1d<W: BitWrite>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &BlockDouble1d,
+) -> u32 {
+    if settings.is_reversible() {
+        return encode_block_reversible_f64::<W, BLOCK_1D_LEN>(
+            settings,
+            stream,
+            block,
+            &SEQUENCY_ORDER_1D,
+            rev_forward_transform_1d_i64,
+        );
+    }
+    encode_block_lossy_f64::<W, BLOCK_1D_LEN>(
+        settings,
+        stream,
+        block,
+        1,
+        &SEQUENCY_ORDER_1D,
+        forward_transform_1d_i64,
+    )
+}
+
+/// Decodes a 1D `f64` block (`zfp_decode_block_double_1`) and returns the bits read.
+pub(crate) fn decode_block_f64_1d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut BlockDouble1d,
+) -> u32 {
+    if settings.is_reversible() {
+        return decode_block_reversible_f64::<R, BLOCK_1D_LEN>(
+            settings,
+            stream,
+            block,
+            &SEQUENCY_ORDER_1D,
+            rev_inverse_transform_1d_i64,
+        );
+    }
+    decode_block_lossy_f64::<R, BLOCK_1D_LEN>(
+        settings,
+        stream,
+        block,
+        1,
+        &SEQUENCY_ORDER_1D,
+        inverse_transform_1d_i64,
     )
 }
 
@@ -228,9 +342,22 @@ pub(crate) fn encode_block_double<W: BitWrite>(
     block: &BlockDouble,
 ) -> u32 {
     if settings.is_reversible() {
-        return encode_block_reversible_f64(settings, stream, block);
+        return encode_block_reversible_f64::<W, BLOCK_LEN>(
+            settings,
+            stream,
+            block,
+            &SEQUENCY_ORDER_2D,
+            rev_forward_transform_2d_i64,
+        );
     }
-    encode_block_lossy_f64(settings, stream, block)
+    encode_block_lossy_f64::<W, BLOCK_LEN>(
+        settings,
+        stream,
+        block,
+        2,
+        &SEQUENCY_ORDER_2D,
+        forward_transform_2d_i64,
+    )
 }
 
 /// Decodes a 2D `f64` block (`zfp_decode_block_double_2`) and returns the bits read.
@@ -240,20 +367,208 @@ pub(crate) fn decode_block_double<R: BitRead>(
     block: &mut BlockDouble,
 ) -> u32 {
     if settings.is_reversible() {
-        return decode_block_reversible_f64(settings, stream, block);
+        return decode_block_reversible_f64::<R, BLOCK_LEN>(
+            settings,
+            stream,
+            block,
+            &SEQUENCY_ORDER_2D,
+            rev_inverse_transform_2d_i64,
+        );
     }
-    decode_block_lossy_f64(settings, stream, block)
+    decode_block_lossy_f64::<R, BLOCK_LEN>(
+        settings,
+        stream,
+        block,
+        2,
+        &SEQUENCY_ORDER_2D,
+        inverse_transform_2d_i64,
+    )
+}
+
+/// Codes a 3D `f64` block (`zfp_encode_block_double_3`) and returns the bits written.
+pub(crate) fn encode_block_f64_3d<W: BitWrite>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &BlockDouble3d,
+) -> u32 {
+    if settings.is_reversible() {
+        return encode_block_reversible_f64::<W, BLOCK_3D_LEN>(
+            settings,
+            stream,
+            block,
+            &SEQUENCY_ORDER_3D,
+            rev_forward_transform_3d_i64,
+        );
+    }
+    encode_block_lossy_f64::<W, BLOCK_3D_LEN>(
+        settings,
+        stream,
+        block,
+        3,
+        &SEQUENCY_ORDER_3D,
+        forward_transform_3d_i64,
+    )
+}
+
+/// Decodes a 3D `f64` block (`zfp_decode_block_double_3`) and returns the bits read.
+pub(crate) fn decode_block_f64_3d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut BlockDouble3d,
+) -> u32 {
+    if settings.is_reversible() {
+        return decode_block_reversible_f64::<R, BLOCK_3D_LEN>(
+            settings,
+            stream,
+            block,
+            &SEQUENCY_ORDER_3D,
+            rev_inverse_transform_3d_i64,
+        );
+    }
+    decode_block_lossy_f64::<R, BLOCK_3D_LEN>(
+        settings,
+        stream,
+        block,
+        3,
+        &SEQUENCY_ORDER_3D,
+        inverse_transform_3d_i64,
+    )
+}
+
+/// Codes a 1D `i32` block (`zfp_encode_block_int32_1`) and returns the bits written.
+pub(crate) fn encode_block_i32_1d<W: BitWrite>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &BlockInt1d,
+) -> u32 {
+    encode_block_int32::<W, BLOCK_1D_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_1D,
+        rev_forward_transform_1d_i32,
+    )
+}
+
+/// Decodes a 1D `i32` block (`zfp_decode_block_int32_1`) and returns the bits read.
+pub(crate) fn decode_block_i32_1d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut BlockInt1d,
+) -> u32 {
+    decode_block_int32::<R, BLOCK_1D_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_1D,
+        rev_inverse_transform_1d_i32,
+    )
+}
+
+/// Codes a 2D `i32` block (`zfp_encode_block_int32_2`) and returns the bits written.
+pub(crate) fn encode_block_i32_2d<W: BitWrite>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &BlockInt2d,
+) -> u32 {
+    encode_block_int32::<W, BLOCK_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_2D,
+        rev_forward_transform_2d_i32,
+    )
+}
+
+/// Decodes a 2D `i32` block (`zfp_decode_block_int32_2`) and returns the bits read.
+pub(crate) fn decode_block_i32_2d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut BlockInt2d,
+) -> u32 {
+    decode_block_int32::<R, BLOCK_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_2D,
+        rev_inverse_transform_2d_i32,
+    )
+}
+
+/// Codes a 3D `i32` block (`zfp_encode_block_int32_3`) and returns the bits written.
+pub(crate) fn encode_block_i32_3d<W: BitWrite>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &BlockInt3d,
+) -> u32 {
+    encode_block_int32::<W, BLOCK_3D_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_3D,
+        rev_forward_transform_3d_i32,
+    )
+}
+
+/// Decodes a 3D `i32` block (`zfp_decode_block_int32_3`) and returns the bits read.
+pub(crate) fn decode_block_i32_3d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut BlockInt3d,
+) -> u32 {
+    decode_block_int32::<R, BLOCK_3D_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_3D,
+        rev_inverse_transform_3d_i32,
+    )
+}
+
+/// Codes a 2D `i64` block (`zfp_encode_block_int64_2`) and returns the bits written.
+pub(crate) fn encode_block_i64_2d<W: BitWrite>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &BlockLong2d,
+) -> u32 {
+    encode_block_int64::<W, BLOCK_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_2D,
+        rev_forward_transform_2d_i64,
+    )
+}
+
+/// Decodes a 2D `i64` block (`zfp_decode_block_int64_2`) and returns the bits read.
+pub(crate) fn decode_block_i64_2d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut BlockLong2d,
+) -> u32 {
+    decode_block_int64::<R, BLOCK_LEN>(
+        settings,
+        stream,
+        block,
+        &SEQUENCY_ORDER_2D,
+        rev_inverse_transform_2d_i64,
+    )
 }
 
 // ============================================================================
-// Partial 2D block boundary extrapolation (`fwd_pad`)
+// Partial 2D & 3D block boundary extrapolation (`fwd_pad`)
 // ============================================================================
 
 /// Extrapolates a partial 1D line of `n` (`1..=3`) values spaced by `stride` into a full
 /// 4-element line using symmetric reflection (`fwd_pad`), avoiding out-of-range float
 /// arithmetic while annihilating high-frequency transform coefficients.
 #[inline]
-pub(crate) fn fwd_pad_line(block: &mut Block, start: usize, n: usize, stride: usize) {
+pub(crate) fn fwd_pad_line<const N: usize>(
+    block: &mut [f32; N],
+    start: usize,
+    n: usize,
+    stride: usize,
+) {
     match n {
         1 => {
             let v0 = block[start];
@@ -300,8 +615,50 @@ pub(crate) fn gather_partial_2d(
     block
 }
 
+/// Gathers an `nx` × `ny` × `nz` (`1 <= nx, ny, nz <= 4`) strided sub-block from `field` into
+/// a 4 × 4 × 4 [`Block3d`] and pads partial X, Y, and Z axes with [`fwd_pad_line`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_partial_3d(
+    field: &[f32],
+    base: usize,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    stride_x: usize,
+    stride_y: usize,
+    stride_z: usize,
+) -> Block3d {
+    let mut block = [0.0f32; BLOCK_3D_LEN];
+    for dz in 0..nz {
+        let slice_offset = base + dz * stride_z;
+        for dy in 0..ny {
+            let row_offset = slice_offset + dy * stride_y;
+            let dst_row = dz * 16 + dy * 4;
+            for dx in 0..nx {
+                block[dst_row + dx] = field[row_offset + dx * stride_x];
+            }
+            if nx < 4 {
+                fwd_pad_line(&mut block, dst_row, nx, 1);
+            }
+        }
+        if ny < 4 {
+            for dx in 0..4 {
+                fwd_pad_line(&mut block, dz * 16 + dx, ny, 4);
+            }
+        }
+    }
+    if nz < 4 {
+        for dy in 0..4 {
+            for dx in 0..4 {
+                fwd_pad_line(&mut block, dy * 4 + dx, nz, 16);
+            }
+        }
+    }
+    block
+}
+
 // ============================================================================
-// Lossy f32 coder (1D, 2D, 3D)
+// Lossy f32 coders (1D, 2D, 3D, and 4D)
 // ============================================================================
 
 fn encode_block_lossy_f32<W: BitWrite, const N: usize>(
@@ -311,7 +668,6 @@ fn encode_block_lossy_f32<W: BitWrite, const N: usize>(
     dimensions: i32,
     perm: &[usize; N],
     transform: fn(&mut [i32; N]),
-    use_swar_16x32: bool,
 ) -> u32 {
     let header_bits = 1 + EXPONENT_BITS_F32;
     if settings.max_bits < header_bits {
@@ -341,40 +697,20 @@ fn encode_block_lossy_f32<W: BitWrite, const N: usize>(
 
     let min_bits = settings.min_bits.saturating_sub(header_bits);
     let max_bits = settings.max_bits - header_bits;
-    let lowest = INT_PRECISION_F32.saturating_sub(prec);
+    let lowest = INT_PRECISION_32.saturating_sub(prec);
+    let planes64 = pack_planes_32(&coefficients);
 
-    let bits = if use_swar_16x32 && N == BLOCK_LEN {
-        let mut coeff16 = [0u32; BLOCK_LEN];
-        coeff16.copy_from_slice(&coefficients);
-        let planes16 = transpose_16x32(&coeff16);
-        let planes64 = planes16.map(u64::from);
-        if is_rate_limited(N, max_bits, prec) {
-            encode_plane_slice_limited(
-                stream,
-                N as u32,
-                max_bits,
-                lowest,
-                INT_PRECISION_F32,
-                &planes64,
-            )
-        } else {
-            encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_F32, &planes64)
-        }
+    let bits = if is_rate_limited(N, max_bits, prec) {
+        encode_plane_slice_limited(
+            stream,
+            N as u32,
+            max_bits,
+            lowest,
+            INT_PRECISION_32,
+            &planes64,
+        )
     } else {
-        let planes64: [u64; 32] =
-            core::array::from_fn(|p| extract_bit_plane_32(&coefficients, p as u32));
-        if is_rate_limited(N, max_bits, prec) {
-            encode_plane_slice_limited(
-                stream,
-                N as u32,
-                max_bits,
-                lowest,
-                INT_PRECISION_F32,
-                &planes64,
-            )
-        } else {
-            encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_F32, &planes64)
-        }
+        encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &planes64)
     };
 
     header_bits + pad_to_min_bits(stream, min_bits, bits)
@@ -387,7 +723,6 @@ fn decode_block_lossy_f32<R: BitRead, const N: usize>(
     dimensions: i32,
     perm: &[usize; N],
     inv_transform: fn(&mut [i32; N]),
-    use_swar_16x32: bool,
 ) -> u32 {
     let header_bits = 1 + EXPONENT_BITS_F32;
     if settings.max_bits < header_bits {
@@ -405,7 +740,7 @@ fn decode_block_lossy_f32<R: BitRead, const N: usize>(
     let prec = precision(max_exponent, settings, dimensions);
     let min_bits = settings.min_bits.saturating_sub(header_bits);
     let max_bits = settings.max_bits - header_bits;
-    let lowest = INT_PRECISION_F32.saturating_sub(prec);
+    let lowest = INT_PRECISION_32.saturating_sub(prec);
 
     let mut planes64 = [0u64; 32];
     let mut bits = if is_rate_limited(N, max_bits, prec) {
@@ -414,29 +749,18 @@ fn decode_block_lossy_f32<R: BitRead, const N: usize>(
             N as u32,
             max_bits,
             lowest,
-            INT_PRECISION_F32,
+            INT_PRECISION_32,
             &mut planes64,
         )
     } else {
-        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_F32, &mut planes64)
+        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &mut planes64)
     };
     bits = skip_to_min_bits(stream, min_bits, bits);
 
+    let coefficients = unpack_planes_32::<N>(&planes64, lowest);
     let mut ints = [0i32; N];
-    if use_swar_16x32 && N == BLOCK_LEN {
-        let planes16 = planes64.map(|p| p as u16);
-        let coeff16 = transpose_32x16(&planes16);
-        for (&coefficient, &at) in coeff16.iter().zip(perm) {
-            ints[at] = from_negabinary_32(coefficient);
-        }
-    } else {
-        let mut coefficients = [0u32; N];
-        for p in lowest..INT_PRECISION_F32 {
-            deposit_bit_plane_32(&mut coefficients, p, planes64[p as usize]);
-        }
-        for (&coefficient, &at) in coefficients.iter().zip(perm) {
-            ints[at] = from_negabinary_32(coefficient);
-        }
+    for (&coefficient, &at) in coefficients.iter().zip(perm) {
+        ints[at] = from_negabinary_32(coefficient);
     }
 
     inv_transform(&mut ints);
@@ -445,14 +769,105 @@ fn decode_block_lossy_f32<R: BitRead, const N: usize>(
     header_bits + bits
 }
 
-// ============================================================================
-// Lossy 2D f64 coder
-// ============================================================================
-
-fn encode_block_lossy_f64<W: BitWrite>(
+fn encode_block_lossy_f32_4d<W: BitWrite>(
     settings: &Settings,
     stream: &mut W,
-    block: &BlockDouble,
+    block: &Block4d,
+) -> u32 {
+    let header_bits = 1 + EXPONENT_BITS_F32;
+    if settings.max_bits < header_bits {
+        stream.write_bit(false);
+        return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
+    let max_exponent = block_exponent_f32(block);
+    let prec = precision(max_exponent, settings, 4);
+    let biased_exponent = if prec == 0 {
+        0
+    } else {
+        (max_exponent + EXPONENT_BIAS_F32) as u32
+    };
+
+    if biased_exponent == 0 {
+        stream.write_bit(false);
+        return pad_to_min_bits(stream, settings.min_bits, 1);
+    }
+
+    stream.write_bits(u64::from(2 * biased_exponent + 1), header_bits);
+
+    let scale = power_of_two(30 - max_exponent);
+    let mut ints = block.map(|value| x86_f32_to_i32(scale * value));
+    forward_transform_4d_i32(&mut ints);
+    let coefficients = PERM_4D.map(|at| to_negabinary_32(ints[at]));
+
+    let min_bits = settings.min_bits.saturating_sub(header_bits);
+    let max_bits = settings.max_bits - header_bits;
+    let lowest = INT_PRECISION_32.saturating_sub(prec);
+    let planes = transpose_256x32(&coefficients);
+
+    let bits = if is_rate_limited(BLOCK_4D_LEN, max_bits, prec) {
+        encode_planes_256_limited(stream, max_bits, lowest, INT_PRECISION_32, &planes)
+    } else {
+        encode_planes_256(stream, lowest, INT_PRECISION_32, &planes)
+    };
+
+    header_bits + pad_to_min_bits(stream, min_bits, bits)
+}
+
+fn decode_block_lossy_f32_4d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut Block4d,
+) -> u32 {
+    let header_bits = 1 + EXPONENT_BITS_F32;
+    if settings.max_bits < header_bits {
+        let _ = stream.read_bit();
+        *block = [0.0; BLOCK_4D_LEN];
+        return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
+    if !stream.read_bit() {
+        *block = [0.0; BLOCK_4D_LEN];
+        return skip_to_min_bits(stream, settings.min_bits, 1);
+    }
+
+    let max_exponent = stream.read_bits(EXPONENT_BITS_F32) as i32 - EXPONENT_BIAS_F32;
+    let prec = precision(max_exponent, settings, 4);
+    let min_bits = settings.min_bits.saturating_sub(header_bits);
+    let max_bits = settings.max_bits - header_bits;
+    let lowest = INT_PRECISION_32.saturating_sub(prec);
+
+    let mut planes = [[0u64; 4]; 32];
+    let mut bits = if is_rate_limited(BLOCK_4D_LEN, max_bits, prec) {
+        decode_planes_256_limited(stream, max_bits, lowest, INT_PRECISION_32, &mut planes)
+    } else {
+        decode_planes_256(stream, lowest, INT_PRECISION_32, &mut planes)
+    };
+    bits = skip_to_min_bits(stream, min_bits, bits);
+
+    let coefficients = transpose_32x256(&planes);
+    let mut ints = [0i32; BLOCK_4D_LEN];
+    for (&coefficient, &at) in coefficients.iter().zip(&PERM_4D) {
+        ints[at] = from_negabinary_32(coefficient);
+    }
+
+    inverse_transform_4d_i32(&mut ints);
+    let scale = power_of_two(max_exponent - 30);
+    *block = ints.map(|int| scale * int as f32);
+    header_bits + bits
+}
+
+// ============================================================================
+// Lossy f64 coders (1D, 2D, and 3D)
+// ============================================================================
+
+fn encode_block_lossy_f64<W: BitWrite, const N: usize>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &[f64; N],
+    dimensions: i32,
+    perm: &[usize; N],
+    transform: fn(&mut [i64; N]),
 ) -> u32 {
     let header_bits = 1 + EXPONENT_BITS_F64;
     if settings.max_bits < header_bits {
@@ -461,7 +876,7 @@ fn encode_block_lossy_f64<W: BitWrite>(
     }
 
     let max_exponent = block_exponent_f64(block);
-    let prec = precision(max_exponent, settings, 2);
+    let prec = precision(max_exponent, settings, dimensions);
     let biased_exponent = if prec == 0 {
         0
     } else {
@@ -477,90 +892,379 @@ fn encode_block_lossy_f64<W: BitWrite>(
 
     let scale = power_of_two_f64(62 - max_exponent);
     let mut ints = block.map(|value| x86_f64_to_i64(scale * value));
-    forward_transform_2d_i64(&mut ints);
-    let coefficients = SEQUENCY_ORDER_2D.map(|at| to_negabinary_64(ints[at]));
+    transform(&mut ints);
+    let coefficients = perm.map(|at| to_negabinary_64(ints[at]));
 
     let min_bits = settings.min_bits.saturating_sub(header_bits);
     let max_bits = settings.max_bits - header_bits;
-    let lowest = INT_PRECISION_F64.saturating_sub(prec);
-    let planes64 = transpose_16x64(&coefficients);
+    let lowest = INT_PRECISION_64.saturating_sub(prec);
+    let planes64 = pack_planes_64(&coefficients);
 
-    let bits = if is_rate_limited(BLOCK_LEN, max_bits, prec) {
+    let bits = if is_rate_limited(N, max_bits, prec) {
         encode_plane_slice_limited(
             stream,
-            BLOCK_LEN as u32,
+            N as u32,
             max_bits,
             lowest,
-            INT_PRECISION_F64,
+            INT_PRECISION_64,
             &planes64,
         )
     } else {
-        encode_plane_slice(
-            stream,
-            BLOCK_LEN as u32,
-            lowest,
-            INT_PRECISION_F64,
-            &planes64,
-        )
+        encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &planes64)
     };
 
     header_bits + pad_to_min_bits(stream, min_bits, bits)
 }
 
-fn decode_block_lossy_f64<R: BitRead>(
+fn decode_block_lossy_f64<R: BitRead, const N: usize>(
     settings: &Settings,
     stream: &mut R,
-    block: &mut BlockDouble,
+    block: &mut [f64; N],
+    dimensions: i32,
+    perm: &[usize; N],
+    inv_transform: fn(&mut [i64; N]),
 ) -> u32 {
     let header_bits = 1 + EXPONENT_BITS_F64;
     if settings.max_bits < header_bits {
         let _ = stream.read_bit();
-        *block = [0.0; BLOCK_LEN];
+        *block = [0.0; N];
         return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
     }
 
     if !stream.read_bit() {
-        *block = [0.0; BLOCK_LEN];
+        *block = [0.0; N];
         return skip_to_min_bits(stream, settings.min_bits, 1);
     }
 
     let max_exponent = stream.read_bits(EXPONENT_BITS_F64) as i32 - EXPONENT_BIAS_F64;
-    let prec = precision(max_exponent, settings, 2);
+    let prec = precision(max_exponent, settings, dimensions);
     let min_bits = settings.min_bits.saturating_sub(header_bits);
     let max_bits = settings.max_bits - header_bits;
-    let lowest = INT_PRECISION_F64.saturating_sub(prec);
+    let lowest = INT_PRECISION_64.saturating_sub(prec);
 
     let mut planes64 = [0u64; 64];
-    let mut bits = if is_rate_limited(BLOCK_LEN, max_bits, prec) {
+    let mut bits = if is_rate_limited(N, max_bits, prec) {
         decode_plane_slice_limited(
             stream,
-            BLOCK_LEN as u32,
+            N as u32,
             max_bits,
             lowest,
-            INT_PRECISION_F64,
+            INT_PRECISION_64,
             &mut planes64,
         )
     } else {
-        decode_plane_slice(
-            stream,
-            BLOCK_LEN as u32,
-            lowest,
-            INT_PRECISION_F64,
-            &mut planes64,
-        )
+        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &mut planes64)
     };
     bits = skip_to_min_bits(stream, min_bits, bits);
 
-    let coeff64 = transpose_64x16(&planes64);
-    let mut ints = [0i64; BLOCK_LEN];
-    for (&coefficient, &at) in coeff64.iter().zip(&SEQUENCY_ORDER_2D) {
+    let coeff64 = unpack_planes_64::<N>(&planes64, lowest);
+    let mut ints = [0i64; N];
+    for (&coefficient, &at) in coeff64.iter().zip(perm) {
         ints[at] = from_negabinary_64(coefficient);
     }
-    inverse_transform_2d_i64(&mut ints);
+    inv_transform(&mut ints);
 
     let scale = power_of_two_f64(max_exponent - 62);
     *block = ints.map(|int| scale * int as f64);
     header_bits + bits
+}
+
+// ============================================================================
+// Integer block coders (`i32` 1D/2D/3D and `i64` 2D)
+// ============================================================================
+
+fn encode_block_int32<W: BitWrite, const N: usize>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &[i32; N],
+    perm: &[usize; N],
+    rev_transform: fn(&mut [i32; N]),
+) -> u32 {
+    if settings.is_reversible() {
+        let rev_header_max = 1 + PBITS_32;
+        if settings.max_bits < rev_header_max {
+            stream.write_bit(false);
+            return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+        }
+        if block.iter().all(|&v| v == 0) {
+            stream.write_bit(false);
+            return pad_to_min_bits(stream, settings.min_bits, 1);
+        }
+        stream.write_bit(true);
+        let mut ints = *block;
+        rev_transform(&mut ints);
+        let coefficients = perm.map(|at| to_negabinary_32(ints[at]));
+        let or_all = coefficients.iter().fold(0u32, |acc, &c| acc | c);
+        debug_assert!(or_all != 0);
+        let lowest = or_all
+            .trailing_zeros()
+            .max(INT_PRECISION_32.saturating_sub(settings.max_precision));
+        let prec = INT_PRECISION_32 - lowest;
+        stream.write_bits(u64::from(lowest), PBITS_32);
+        let planes64 = pack_planes_32(&coefficients);
+        let max_plane_bits = settings.max_bits - rev_header_max;
+        let plane_bits = if is_rate_limited(N, max_plane_bits, prec) {
+            encode_plane_slice_limited(
+                stream,
+                N as u32,
+                max_plane_bits,
+                lowest,
+                INT_PRECISION_32,
+                &planes64,
+            )
+        } else {
+            encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &planes64)
+        };
+        return pad_to_min_bits(stream, settings.min_bits, rev_header_max + plane_bits);
+    }
+
+    let lowest = INT_PRECISION_32.saturating_sub(settings.max_precision);
+    let prec = INT_PRECISION_32 - lowest;
+    if prec == 0 || settings.max_bits == 0 {
+        return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 0);
+    }
+
+    let mut ints = *block;
+    rev_transform(&mut ints);
+    let coefficients = perm.map(|at| to_negabinary_32(ints[at]));
+    let planes64 = pack_planes_32(&coefficients);
+    let bits = if is_rate_limited(N, settings.max_bits, prec) {
+        encode_plane_slice_limited(
+            stream,
+            N as u32,
+            settings.max_bits,
+            lowest,
+            INT_PRECISION_32,
+            &planes64,
+        )
+    } else {
+        encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &planes64)
+    };
+    pad_to_min_bits(stream, settings.min_bits, bits)
+}
+
+fn decode_block_int32<R: BitRead, const N: usize>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut [i32; N],
+    perm: &[usize; N],
+    rev_inv_transform: fn(&mut [i32; N]),
+) -> u32 {
+    if settings.is_reversible() {
+        let rev_header_max = 1 + PBITS_32;
+        if settings.max_bits < rev_header_max {
+            let _ = stream.read_bit();
+            *block = [0; N];
+            return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+        }
+        if !stream.read_bit() {
+            *block = [0; N];
+            return skip_to_min_bits(stream, settings.min_bits, 1);
+        }
+        let lowest = (stream.read_bits(PBITS_32) as u32)
+            .max(INT_PRECISION_32.saturating_sub(settings.max_precision));
+        let prec = INT_PRECISION_32 - lowest;
+        let max_plane_bits = settings.max_bits - rev_header_max;
+        let mut planes64 = [0u64; 32];
+        let plane_bits = if is_rate_limited(N, max_plane_bits, prec) {
+            decode_plane_slice_limited(
+                stream,
+                N as u32,
+                max_plane_bits,
+                lowest,
+                INT_PRECISION_32,
+                &mut planes64,
+            )
+        } else {
+            decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &mut planes64)
+        };
+        let total = skip_to_min_bits(stream, settings.min_bits, rev_header_max + plane_bits);
+        let coefficients = unpack_planes_32::<N>(&planes64, lowest);
+        let mut ints = [0i32; N];
+        for (&coefficient, &at) in coefficients.iter().zip(perm) {
+            ints[at] = from_negabinary_32(coefficient);
+        }
+        rev_inv_transform(&mut ints);
+        *block = ints;
+        return total;
+    }
+
+    let lowest = INT_PRECISION_32.saturating_sub(settings.max_precision);
+    let prec = INT_PRECISION_32 - lowest;
+    if prec == 0 || settings.max_bits == 0 {
+        *block = [0; N];
+        return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 0);
+    }
+
+    let mut planes64 = [0u64; 32];
+    let bits = if is_rate_limited(N, settings.max_bits, prec) {
+        decode_plane_slice_limited(
+            stream,
+            N as u32,
+            settings.max_bits,
+            lowest,
+            INT_PRECISION_32,
+            &mut planes64,
+        )
+    } else {
+        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &mut planes64)
+    };
+    let total = skip_to_min_bits(stream, settings.min_bits, bits);
+    let coefficients = unpack_planes_32::<N>(&planes64, lowest);
+    let mut ints = [0i32; N];
+    for (&coefficient, &at) in coefficients.iter().zip(perm) {
+        ints[at] = from_negabinary_32(coefficient);
+    }
+    rev_inv_transform(&mut ints);
+    *block = ints;
+    total
+}
+
+fn encode_block_int64<W: BitWrite, const N: usize>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &[i64; N],
+    perm: &[usize; N],
+    rev_transform: fn(&mut [i64; N]),
+) -> u32 {
+    if settings.is_reversible() {
+        let rev_header_max = 1 + PBITS_64;
+        if settings.max_bits < rev_header_max {
+            stream.write_bit(false);
+            return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+        }
+        if block.iter().all(|&v| v == 0) {
+            stream.write_bit(false);
+            return pad_to_min_bits(stream, settings.min_bits, 1);
+        }
+        stream.write_bit(true);
+        let mut ints = *block;
+        rev_transform(&mut ints);
+        let coefficients = perm.map(|at| to_negabinary_64(ints[at]));
+        let or_all = coefficients.iter().fold(0u64, |acc, &c| acc | c);
+        debug_assert!(or_all != 0);
+        let lowest = or_all
+            .trailing_zeros()
+            .max(INT_PRECISION_64.saturating_sub(settings.max_precision));
+        let prec = INT_PRECISION_64 - lowest;
+        stream.write_bits(u64::from(lowest), PBITS_64);
+        let planes64 = pack_planes_64(&coefficients);
+        let max_plane_bits = settings.max_bits - rev_header_max;
+        let plane_bits = if is_rate_limited(N, max_plane_bits, prec) {
+            encode_plane_slice_limited(
+                stream,
+                N as u32,
+                max_plane_bits,
+                lowest,
+                INT_PRECISION_64,
+                &planes64,
+            )
+        } else {
+            encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &planes64)
+        };
+        return pad_to_min_bits(stream, settings.min_bits, rev_header_max + plane_bits);
+    }
+
+    let lowest = INT_PRECISION_64.saturating_sub(settings.max_precision);
+    let prec = INT_PRECISION_64 - lowest;
+    if prec == 0 || settings.max_bits == 0 {
+        return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 0);
+    }
+
+    let mut ints = *block;
+    rev_transform(&mut ints);
+    let coefficients = perm.map(|at| to_negabinary_64(ints[at]));
+    let planes64 = pack_planes_64(&coefficients);
+    let bits = if is_rate_limited(N, settings.max_bits, prec) {
+        encode_plane_slice_limited(
+            stream,
+            N as u32,
+            settings.max_bits,
+            lowest,
+            INT_PRECISION_64,
+            &planes64,
+        )
+    } else {
+        encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &planes64)
+    };
+    pad_to_min_bits(stream, settings.min_bits, bits)
+}
+
+fn decode_block_int64<R: BitRead, const N: usize>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut [i64; N],
+    perm: &[usize; N],
+    rev_inv_transform: fn(&mut [i64; N]),
+) -> u32 {
+    if settings.is_reversible() {
+        let rev_header_max = 1 + PBITS_64;
+        if settings.max_bits < rev_header_max {
+            let _ = stream.read_bit();
+            *block = [0; N];
+            return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+        }
+        if !stream.read_bit() {
+            *block = [0; N];
+            return skip_to_min_bits(stream, settings.min_bits, 1);
+        }
+        let lowest = (stream.read_bits(PBITS_64) as u32)
+            .max(INT_PRECISION_64.saturating_sub(settings.max_precision));
+        let prec = INT_PRECISION_64 - lowest;
+        let max_plane_bits = settings.max_bits - rev_header_max;
+        let mut planes64 = [0u64; 64];
+        let plane_bits = if is_rate_limited(N, max_plane_bits, prec) {
+            decode_plane_slice_limited(
+                stream,
+                N as u32,
+                max_plane_bits,
+                lowest,
+                INT_PRECISION_64,
+                &mut planes64,
+            )
+        } else {
+            decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &mut planes64)
+        };
+        let total = skip_to_min_bits(stream, settings.min_bits, rev_header_max + plane_bits);
+        let coeff64 = unpack_planes_64::<N>(&planes64, lowest);
+        let mut ints = [0i64; N];
+        for (&coefficient, &at) in coeff64.iter().zip(perm) {
+            ints[at] = from_negabinary_64(coefficient);
+        }
+        rev_inv_transform(&mut ints);
+        *block = ints;
+        return total;
+    }
+
+    let lowest = INT_PRECISION_64.saturating_sub(settings.max_precision);
+    let prec = INT_PRECISION_64 - lowest;
+    if prec == 0 || settings.max_bits == 0 {
+        *block = [0; N];
+        return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 0);
+    }
+
+    let mut planes64 = [0u64; 64];
+    let bits = if is_rate_limited(N, settings.max_bits, prec) {
+        decode_plane_slice_limited(
+            stream,
+            N as u32,
+            settings.max_bits,
+            lowest,
+            INT_PRECISION_64,
+            &mut planes64,
+        )
+    } else {
+        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &mut planes64)
+    };
+    let total = skip_to_min_bits(stream, settings.min_bits, bits);
+    let coeff64 = unpack_planes_64::<N>(&planes64, lowest);
+    let mut ints = [0i64; N];
+    for (&coefficient, &at) in coeff64.iter().zip(perm) {
+        ints[at] = from_negabinary_64(coefficient);
+    }
+    rev_inv_transform(&mut ints);
+    *block = ints;
+    total
 }
 
 // ============================================================================
@@ -606,7 +1310,7 @@ fn try_lossless_bfp_f32<const N: usize>(block: &[f32; N]) -> Option<(u32, [i32; 
     Some((biased, ints))
 }
 
-fn try_lossless_bfp_f64(block: &BlockDouble) -> Option<(u32, [i64; BLOCK_LEN])> {
+fn try_lossless_bfp_f64<const N: usize>(block: &[f64; N]) -> Option<(u32, [i64; N])> {
     if block
         .iter()
         .any(|v| !v.is_finite() || (v.to_bits() == 0x8000_0000_0000_0000))
@@ -636,6 +1340,12 @@ fn encode_block_reversible_f32<W: BitWrite, const N: usize>(
     perm: &[usize; N],
     rev_transform: fn(&mut [i32; N]),
 ) -> u32 {
+    let rev_header_max = 2 + EXPONENT_BITS_F32 + PBITS_32;
+    if settings.max_bits < rev_header_max {
+        stream.write_bit(false);
+        return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
     // Only an all-+0.0 block takes the single-bit zero shortcut (`-0.0` is preserved!).
     if block.iter().all(|v| v.to_bits() == 0) {
         stream.write_bit(false);
@@ -660,19 +1370,12 @@ fn encode_block_reversible_f32<W: BitWrite, const N: usize>(
     debug_assert!(or_all != 0);
     let lowest = or_all
         .trailing_zeros()
-        .max(INT_PRECISION_F32.saturating_sub(settings.max_precision));
-    let prec = INT_PRECISION_F32 - lowest;
-    stream.write_bits(u64::from(lowest), PBITS_F32);
-    let used_header = header_bits + PBITS_F32;
+        .max(INT_PRECISION_32.saturating_sub(settings.max_precision));
+    let prec = INT_PRECISION_32 - lowest;
+    stream.write_bits(u64::from(lowest), PBITS_32);
+    let used_header = header_bits + PBITS_32;
 
-    let planes64: [u64; 32] = if N == BLOCK_LEN {
-        let mut coeff16 = [0u32; BLOCK_LEN];
-        coeff16.copy_from_slice(&coefficients);
-        transpose_16x32(&coeff16).map(u64::from)
-    } else {
-        core::array::from_fn(|p| extract_bit_plane_32(&coefficients, p as u32))
-    };
-
+    let planes64 = pack_planes_32(&coefficients);
     let max_plane_bits = settings.max_bits.saturating_sub(used_header);
     let plane_bits = if is_rate_limited(N, max_plane_bits, prec) {
         encode_plane_slice_limited(
@@ -680,11 +1383,11 @@ fn encode_block_reversible_f32<W: BitWrite, const N: usize>(
             N as u32,
             max_plane_bits,
             lowest,
-            INT_PRECISION_F32,
+            INT_PRECISION_32,
             &planes64,
         )
     } else {
-        encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_F32, &planes64)
+        encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &planes64)
     };
     let total = used_header + plane_bits;
     pad_to_min_bits(stream, settings.min_bits, total)
@@ -697,6 +1400,13 @@ fn decode_block_reversible_f32<R: BitRead, const N: usize>(
     perm: &[usize; N],
     rev_inv_transform: fn(&mut [i32; N]),
 ) -> u32 {
+    let rev_header_max = 2 + EXPONENT_BITS_F32 + PBITS_32;
+    if settings.max_bits < rev_header_max {
+        let _ = stream.read_bit();
+        *block = [0.0; N];
+        return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
     if !stream.read_bit() {
         *block = [0.0; N];
         return skip_to_min_bits(stream, settings.min_bits, 1);
@@ -710,10 +1420,10 @@ fn decode_block_reversible_f32<R: BitRead, const N: usize>(
         (2, 0)
     };
 
-    let lowest = (stream.read_bits(PBITS_F32) as u32)
-        .max(INT_PRECISION_F32.saturating_sub(settings.max_precision));
-    let prec = INT_PRECISION_F32 - lowest;
-    let used_header = header_bits + PBITS_F32;
+    let lowest = (stream.read_bits(PBITS_32) as u32)
+        .max(INT_PRECISION_32.saturating_sub(settings.max_precision));
+    let prec = INT_PRECISION_32 - lowest;
+    let used_header = header_bits + PBITS_32;
     let max_plane_bits = settings.max_bits.saturating_sub(used_header);
 
     let mut planes64 = [0u64; 32];
@@ -723,29 +1433,18 @@ fn decode_block_reversible_f32<R: BitRead, const N: usize>(
             N as u32,
             max_plane_bits,
             lowest,
-            INT_PRECISION_F32,
+            INT_PRECISION_32,
             &mut planes64,
         )
     } else {
-        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_F32, &mut planes64)
+        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_32, &mut planes64)
     };
     let total = skip_to_min_bits(stream, settings.min_bits, used_header + plane_bits);
 
+    let coefficients = unpack_planes_32::<N>(&planes64, lowest);
     let mut ints = [0i32; N];
-    if N == BLOCK_LEN {
-        let planes16 = planes64.map(|p| p as u16);
-        let coeff16 = transpose_32x16(&planes16);
-        for (&coefficient, &at) in coeff16.iter().zip(perm) {
-            ints[at] = from_negabinary_32(coefficient);
-        }
-    } else {
-        let mut coefficients = [0u32; N];
-        for p in lowest..INT_PRECISION_F32 {
-            deposit_bit_plane_32(&mut coefficients, p, planes64[p as usize]);
-        }
-        for (&coefficient, &at) in coefficients.iter().zip(perm) {
-            ints[at] = from_negabinary_32(coefficient);
-        }
+    for (&coefficient, &at) in coefficients.iter().zip(perm) {
+        ints[at] = from_negabinary_32(coefficient);
     }
 
     rev_inv_transform(&mut ints);
@@ -758,11 +1457,129 @@ fn decode_block_reversible_f32<R: BitRead, const N: usize>(
     total
 }
 
-fn encode_block_reversible_f64<W: BitWrite>(
+fn encode_block_reversible_f32_4d<W: BitWrite>(
     settings: &Settings,
     stream: &mut W,
-    block: &BlockDouble,
+    block: &Block4d,
 ) -> u32 {
+    let rev_header_max = 2 + EXPONENT_BITS_F32 + PBITS_32;
+    if settings.max_bits < rev_header_max {
+        stream.write_bit(false);
+        return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
+    if block.iter().all(|v| v.to_bits() == 0) {
+        stream.write_bit(false);
+        return pad_to_min_bits(stream, settings.min_bits, 1);
+    }
+
+    stream.write_bit(true);
+    let (header_bits, mut ints) =
+        if let Some((biased_exponent, bfp_ints)) = try_lossless_bfp_f32(block) {
+            stream.write_bit(true);
+            stream.write_bits(u64::from(biased_exponent), EXPONENT_BITS_F32);
+            (1 + 1 + EXPONENT_BITS_F32, bfp_ints)
+        } else {
+            stream.write_bit(false);
+            let punned = block.map(|v| ieee_f32_involution(v.to_bits()) as i32);
+            (2, punned)
+        };
+
+    rev_forward_transform_4d_i32(&mut ints);
+    let coefficients = PERM_4D.map(|at| to_negabinary_32(ints[at]));
+    let or_all = coefficients.iter().fold(0u32, |acc, &c| acc | c);
+    debug_assert!(or_all != 0);
+    let lowest = or_all
+        .trailing_zeros()
+        .max(INT_PRECISION_32.saturating_sub(settings.max_precision));
+    let prec = INT_PRECISION_32 - lowest;
+    stream.write_bits(u64::from(lowest), PBITS_32);
+    let used_header = header_bits + PBITS_32;
+
+    let planes = transpose_256x32(&coefficients);
+    let max_plane_bits = settings.max_bits.saturating_sub(used_header);
+    let plane_bits = if is_rate_limited(BLOCK_4D_LEN, max_plane_bits, prec) {
+        encode_planes_256_limited(stream, max_plane_bits, lowest, INT_PRECISION_32, &planes)
+    } else {
+        encode_planes_256(stream, lowest, INT_PRECISION_32, &planes)
+    };
+    pad_to_min_bits(stream, settings.min_bits, used_header + plane_bits)
+}
+
+fn decode_block_reversible_f32_4d<R: BitRead>(
+    settings: &Settings,
+    stream: &mut R,
+    block: &mut Block4d,
+) -> u32 {
+    let rev_header_max = 2 + EXPONENT_BITS_F32 + PBITS_32;
+    if settings.max_bits < rev_header_max {
+        let _ = stream.read_bit();
+        *block = [0.0; BLOCK_4D_LEN];
+        return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
+    if !stream.read_bit() {
+        *block = [0.0; BLOCK_4D_LEN];
+        return skip_to_min_bits(stream, settings.min_bits, 1);
+    }
+
+    let is_bfp = stream.read_bit();
+    let (header_bits, max_exponent) = if is_bfp {
+        let exp = stream.read_bits(EXPONENT_BITS_F32) as i32 - EXPONENT_BIAS_F32;
+        (1 + 1 + EXPONENT_BITS_F32, exp)
+    } else {
+        (2, 0)
+    };
+
+    let lowest = (stream.read_bits(PBITS_32) as u32)
+        .max(INT_PRECISION_32.saturating_sub(settings.max_precision));
+    let prec = INT_PRECISION_32 - lowest;
+    let used_header = header_bits + PBITS_32;
+    let max_plane_bits = settings.max_bits.saturating_sub(used_header);
+
+    let mut planes = [[0u64; 4]; 32];
+    let plane_bits = if is_rate_limited(BLOCK_4D_LEN, max_plane_bits, prec) {
+        decode_planes_256_limited(
+            stream,
+            max_plane_bits,
+            lowest,
+            INT_PRECISION_32,
+            &mut planes,
+        )
+    } else {
+        decode_planes_256(stream, lowest, INT_PRECISION_32, &mut planes)
+    };
+    let total = skip_to_min_bits(stream, settings.min_bits, used_header + plane_bits);
+
+    let coefficients = transpose_32x256(&planes);
+    let mut ints = [0i32; BLOCK_4D_LEN];
+    for (&coefficient, &at) in coefficients.iter().zip(&PERM_4D) {
+        ints[at] = from_negabinary_32(coefficient);
+    }
+
+    rev_inverse_transform_4d_i32(&mut ints);
+    if is_bfp {
+        let scale = power_of_two(max_exponent - 30);
+        *block = ints.map(|q| scale * q as f32);
+    } else {
+        *block = ints.map(|q| f32::from_bits(ieee_f32_involution(q as u32)));
+    }
+    total
+}
+
+fn encode_block_reversible_f64<W: BitWrite, const N: usize>(
+    settings: &Settings,
+    stream: &mut W,
+    block: &[f64; N],
+    perm: &[usize; N],
+    rev_transform: fn(&mut [i64; N]),
+) -> u32 {
+    let rev_header_max = 2 + EXPONENT_BITS_F64 + PBITS_64;
+    if settings.max_bits < rev_header_max {
+        stream.write_bit(false);
+        return pad_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
     if block.iter().all(|v| v.to_bits() == 0) {
         stream.write_bit(false);
         return pad_to_min_bits(stream, settings.min_bits, 1);
@@ -780,47 +1597,50 @@ fn encode_block_reversible_f64<W: BitWrite>(
             (2, punned)
         };
 
-    rev_forward_transform_2d_i64(&mut ints);
-    let coefficients = SEQUENCY_ORDER_2D.map(|at| to_negabinary_64(ints[at]));
+    rev_transform(&mut ints);
+    let coefficients = perm.map(|at| to_negabinary_64(ints[at]));
     let or_all = coefficients.iter().fold(0u64, |acc, &c| acc | c);
     debug_assert!(or_all != 0);
     let lowest = or_all
         .trailing_zeros()
-        .max(INT_PRECISION_F64.saturating_sub(settings.max_precision));
-    let prec = INT_PRECISION_F64 - lowest;
-    stream.write_bits(u64::from(lowest), PBITS_F64);
-    let used_header = header_bits + PBITS_F64;
+        .max(INT_PRECISION_64.saturating_sub(settings.max_precision));
+    let prec = INT_PRECISION_64 - lowest;
+    stream.write_bits(u64::from(lowest), PBITS_64);
+    let used_header = header_bits + PBITS_64;
 
-    let planes64 = transpose_16x64(&coefficients);
+    let planes64 = pack_planes_64(&coefficients);
     let max_plane_bits = settings.max_bits.saturating_sub(used_header);
-    let plane_bits = if is_rate_limited(BLOCK_LEN, max_plane_bits, prec) {
+    let plane_bits = if is_rate_limited(N, max_plane_bits, prec) {
         encode_plane_slice_limited(
             stream,
-            BLOCK_LEN as u32,
+            N as u32,
             max_plane_bits,
             lowest,
-            INT_PRECISION_F64,
+            INT_PRECISION_64,
             &planes64,
         )
     } else {
-        encode_plane_slice(
-            stream,
-            BLOCK_LEN as u32,
-            lowest,
-            INT_PRECISION_F64,
-            &planes64,
-        )
+        encode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &planes64)
     };
     pad_to_min_bits(stream, settings.min_bits, used_header + plane_bits)
 }
 
-fn decode_block_reversible_f64<R: BitRead>(
+fn decode_block_reversible_f64<R: BitRead, const N: usize>(
     settings: &Settings,
     stream: &mut R,
-    block: &mut BlockDouble,
+    block: &mut [f64; N],
+    perm: &[usize; N],
+    rev_inv_transform: fn(&mut [i64; N]),
 ) -> u32 {
+    let rev_header_max = 2 + EXPONENT_BITS_F64 + PBITS_64;
+    if settings.max_bits < rev_header_max {
+        let _ = stream.read_bit();
+        *block = [0.0; N];
+        return skip_to_min_bits(stream, settings.min_bits.min(settings.max_bits), 1);
+    }
+
     if !stream.read_bit() {
-        *block = [0.0; BLOCK_LEN];
+        *block = [0.0; N];
         return skip_to_min_bits(stream, settings.min_bits, 1);
     }
 
@@ -832,40 +1652,34 @@ fn decode_block_reversible_f64<R: BitRead>(
         (2, 0)
     };
 
-    let lowest = (stream.read_bits(PBITS_F64) as u32)
-        .max(INT_PRECISION_F64.saturating_sub(settings.max_precision));
-    let prec = INT_PRECISION_F64 - lowest;
-    let used_header = header_bits + PBITS_F64;
+    let lowest = (stream.read_bits(PBITS_64) as u32)
+        .max(INT_PRECISION_64.saturating_sub(settings.max_precision));
+    let prec = INT_PRECISION_64 - lowest;
+    let used_header = header_bits + PBITS_64;
     let max_plane_bits = settings.max_bits.saturating_sub(used_header);
 
     let mut planes64 = [0u64; 64];
-    let plane_bits = if is_rate_limited(BLOCK_LEN, max_plane_bits, prec) {
+    let plane_bits = if is_rate_limited(N, max_plane_bits, prec) {
         decode_plane_slice_limited(
             stream,
-            BLOCK_LEN as u32,
+            N as u32,
             max_plane_bits,
             lowest,
-            INT_PRECISION_F64,
+            INT_PRECISION_64,
             &mut planes64,
         )
     } else {
-        decode_plane_slice(
-            stream,
-            BLOCK_LEN as u32,
-            lowest,
-            INT_PRECISION_F64,
-            &mut planes64,
-        )
+        decode_plane_slice(stream, N as u32, lowest, INT_PRECISION_64, &mut planes64)
     };
     let total = skip_to_min_bits(stream, settings.min_bits, used_header + plane_bits);
 
-    let coeff64 = transpose_64x16(&planes64);
-    let mut ints = [0i64; BLOCK_LEN];
-    for (&coefficient, &at) in coeff64.iter().zip(&SEQUENCY_ORDER_2D) {
+    let coeff64 = unpack_planes_64::<N>(&planes64, lowest);
+    let mut ints = [0i64; N];
+    for (&coefficient, &at) in coeff64.iter().zip(perm) {
         ints[at] = from_negabinary_64(coefficient);
     }
 
-    rev_inverse_transform_2d_i64(&mut ints);
+    rev_inv_transform(&mut ints);
     if is_bfp {
         let scale = power_of_two_f64(max_exponent - 62);
         *block = ints.map(|q| scale * q as f64);
@@ -922,7 +1736,7 @@ fn block_exponent_f32<const N: usize>(block: &[f32; N]) -> i32 {
     }
 }
 
-fn block_exponent_f64(block: &BlockDouble) -> i32 {
+fn block_exponent_f64<const N: usize>(block: &[f64; N]) -> i32 {
     let max = block
         .iter()
         .map(|value| value.abs())
@@ -963,7 +1777,7 @@ fn from_negabinary_64(value: u64) -> i64 {
 }
 
 // ============================================================================
-// Lossy and reversible lifting transforms (1D, 2D, 3D i32 and 2D i64)
+// Lossy and reversible lifting transforms (1D-4D i32 and 1D-3D i64)
 // ============================================================================
 
 fn forward_transform_1d_i32(ints: &mut [i32; BLOCK_1D_LEN]) {
@@ -1028,6 +1842,76 @@ fn inverse_transform_3d_i32(ints: &mut [i32; BLOCK_3D_LEN]) {
     }
 }
 
+fn forward_transform_4d_i32(ints: &mut [i32; BLOCK_4D_LEN]) {
+    for w in 0..4 {
+        for z in 0..4 {
+            for y in 0..4 {
+                forward_lift_i32(ints, 64 * w + 16 * z + 4 * y, 1);
+            }
+        }
+    }
+    for w in 0..4 {
+        for z in 0..4 {
+            for x in 0..4 {
+                forward_lift_i32(ints, 64 * w + 16 * z + x, 4);
+            }
+        }
+    }
+    for w in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                forward_lift_i32(ints, 64 * w + 4 * y + x, 16);
+            }
+        }
+    }
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                forward_lift_i32(ints, 16 * z + 4 * y + x, 64);
+            }
+        }
+    }
+}
+
+fn inverse_transform_4d_i32(ints: &mut [i32; BLOCK_4D_LEN]) {
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                inverse_lift_i32(ints, 16 * z + 4 * y + x, 64);
+            }
+        }
+    }
+    for w in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                inverse_lift_i32(ints, 64 * w + 4 * y + x, 16);
+            }
+        }
+    }
+    for w in 0..4 {
+        for z in 0..4 {
+            for x in 0..4 {
+                inverse_lift_i32(ints, 64 * w + 16 * z + x, 4);
+            }
+        }
+    }
+    for w in 0..4 {
+        for z in 0..4 {
+            for y in 0..4 {
+                inverse_lift_i32(ints, 64 * w + 16 * z + 4 * y, 1);
+            }
+        }
+    }
+}
+
+fn forward_transform_1d_i64(ints: &mut [i64; BLOCK_1D_LEN]) {
+    forward_lift_i64(ints, 0, 1);
+}
+
+fn inverse_transform_1d_i64(ints: &mut [i64; BLOCK_1D_LEN]) {
+    inverse_lift_i64(ints, 0, 1);
+}
+
 fn forward_transform_2d_i64(ints: &mut [i64; BLOCK_LEN]) {
     for row in 0..4 {
         forward_lift_i64(ints, 4 * row, 1);
@@ -1043,6 +1927,42 @@ fn inverse_transform_2d_i64(ints: &mut [i64; BLOCK_LEN]) {
     }
     for row in 0..4 {
         inverse_lift_i64(ints, 4 * row, 1);
+    }
+}
+
+fn forward_transform_3d_i64(ints: &mut [i64; BLOCK_3D_LEN]) {
+    for z in 0..4 {
+        for y in 0..4 {
+            forward_lift_i64(ints, 16 * z + 4 * y, 1);
+        }
+    }
+    for z in 0..4 {
+        for x in 0..4 {
+            forward_lift_i64(ints, 16 * z + x, 4);
+        }
+    }
+    for y in 0..4 {
+        for x in 0..4 {
+            forward_lift_i64(ints, 4 * y + x, 16);
+        }
+    }
+}
+
+fn inverse_transform_3d_i64(ints: &mut [i64; BLOCK_3D_LEN]) {
+    for y in 0..4 {
+        for x in 0..4 {
+            inverse_lift_i64(ints, 4 * y + x, 16);
+        }
+    }
+    for z in 0..4 {
+        for x in 0..4 {
+            inverse_lift_i64(ints, 16 * z + x, 4);
+        }
+    }
+    for z in 0..4 {
+        for y in 0..4 {
+            inverse_lift_i64(ints, 16 * z + 4 * y, 1);
+        }
     }
 }
 
@@ -1108,6 +2028,76 @@ fn rev_inverse_transform_3d_i32(ints: &mut [i32; BLOCK_3D_LEN]) {
     }
 }
 
+fn rev_forward_transform_4d_i32(ints: &mut [i32; BLOCK_4D_LEN]) {
+    for w in 0..4 {
+        for z in 0..4 {
+            for y in 0..4 {
+                rev_forward_lift_i32(ints, 64 * w + 16 * z + 4 * y, 1);
+            }
+        }
+    }
+    for w in 0..4 {
+        for z in 0..4 {
+            for x in 0..4 {
+                rev_forward_lift_i32(ints, 64 * w + 16 * z + x, 4);
+            }
+        }
+    }
+    for w in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                rev_forward_lift_i32(ints, 64 * w + 4 * y + x, 16);
+            }
+        }
+    }
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                rev_forward_lift_i32(ints, 16 * z + 4 * y + x, 64);
+            }
+        }
+    }
+}
+
+fn rev_inverse_transform_4d_i32(ints: &mut [i32; BLOCK_4D_LEN]) {
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                rev_inverse_lift_i32(ints, 16 * z + 4 * y + x, 64);
+            }
+        }
+    }
+    for w in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                rev_inverse_lift_i32(ints, 64 * w + 4 * y + x, 16);
+            }
+        }
+    }
+    for w in 0..4 {
+        for z in 0..4 {
+            for x in 0..4 {
+                rev_inverse_lift_i32(ints, 64 * w + 16 * z + x, 4);
+            }
+        }
+    }
+    for w in 0..4 {
+        for z in 0..4 {
+            for y in 0..4 {
+                rev_inverse_lift_i32(ints, 64 * w + 16 * z + 4 * y, 1);
+            }
+        }
+    }
+}
+
+fn rev_forward_transform_1d_i64(ints: &mut [i64; BLOCK_1D_LEN]) {
+    rev_forward_lift_i64(ints, 0, 1);
+}
+
+fn rev_inverse_transform_1d_i64(ints: &mut [i64; BLOCK_1D_LEN]) {
+    rev_inverse_lift_i64(ints, 0, 1);
+}
+
 fn rev_forward_transform_2d_i64(ints: &mut [i64; BLOCK_LEN]) {
     for row in 0..4 {
         rev_forward_lift_i64(ints, 4 * row, 1);
@@ -1123,6 +2113,42 @@ fn rev_inverse_transform_2d_i64(ints: &mut [i64; BLOCK_LEN]) {
     }
     for row in 0..4 {
         rev_inverse_lift_i64(ints, 4 * row, 1);
+    }
+}
+
+fn rev_forward_transform_3d_i64(ints: &mut [i64; BLOCK_3D_LEN]) {
+    for z in 0..4 {
+        for y in 0..4 {
+            rev_forward_lift_i64(ints, 16 * z + 4 * y, 1);
+        }
+    }
+    for z in 0..4 {
+        for x in 0..4 {
+            rev_forward_lift_i64(ints, 16 * z + x, 4);
+        }
+    }
+    for y in 0..4 {
+        for x in 0..4 {
+            rev_forward_lift_i64(ints, 4 * y + x, 16);
+        }
+    }
+}
+
+fn rev_inverse_transform_3d_i64(ints: &mut [i64; BLOCK_3D_LEN]) {
+    for y in 0..4 {
+        for x in 0..4 {
+            rev_inverse_lift_i64(ints, 4 * y + x, 16);
+        }
+    }
+    for z in 0..4 {
+        for x in 0..4 {
+            rev_inverse_lift_i64(ints, 16 * z + x, 4);
+        }
+    }
+    for z in 0..4 {
+        for y in 0..4 {
+            rev_inverse_lift_i64(ints, 16 * z + 4 * y, 1);
+        }
     }
 }
 
@@ -1175,7 +2201,7 @@ fn inverse_lift_i32<const N: usize>(ints: &mut [i32; N], start: usize, stride: u
 }
 
 #[inline]
-fn forward_lift_i64(ints: &mut [i64; BLOCK_LEN], start: usize, stride: usize) {
+fn forward_lift_i64<const N: usize>(ints: &mut [i64; N], start: usize, stride: usize) {
     let at = [
         start,
         start + stride,
@@ -1199,7 +2225,7 @@ fn forward_lift_i64(ints: &mut [i64; BLOCK_LEN], start: usize, stride: usize) {
 }
 
 #[inline]
-fn inverse_lift_i64(ints: &mut [i64; BLOCK_LEN], start: usize, stride: usize) {
+fn inverse_lift_i64<const N: usize>(ints: &mut [i64; N], start: usize, stride: usize) {
     let at = [
         start,
         start + stride,
@@ -1273,7 +2299,7 @@ fn rev_inverse_lift_i32<const N: usize>(ints: &mut [i32; N], start: usize, strid
 }
 
 #[inline]
-fn rev_forward_lift_i64(ints: &mut [i64; BLOCK_LEN], start: usize, stride: usize) {
+fn rev_forward_lift_i64<const N: usize>(ints: &mut [i64; N], start: usize, stride: usize) {
     let at = [
         start,
         start + stride,
@@ -1297,7 +2323,7 @@ fn rev_forward_lift_i64(ints: &mut [i64; BLOCK_LEN], start: usize, stride: usize
 }
 
 #[inline]
-fn rev_inverse_lift_i64(ints: &mut [i64; BLOCK_LEN], start: usize, stride: usize) {
+fn rev_inverse_lift_i64<const N: usize>(ints: &mut [i64; N], start: usize, stride: usize) {
     let at = [
         start,
         start + stride,
@@ -1321,7 +2347,7 @@ fn rev_inverse_lift_i64(ints: &mut [i64; BLOCK_LEN], start: usize, stride: usize
 }
 
 // ============================================================================
-// SWAR 16x32 (and 16x64) bit-matrix transposes
+// SWAR bit-matrix transposes (16x32, 64x32, 256x32, 16x64, 64x64)
 // ============================================================================
 
 /// Four-stage 64-bit SWAR butterfly transposing 16 `u32` coefficients into 32 `u16` bit
@@ -1403,6 +2429,94 @@ pub(crate) fn transpose_32x16(planes: &[u16; 32]) -> [u32; 16] {
     coeffs
 }
 
+#[inline]
+fn transpose_64x32_slice(coeffs: &[u32]) -> [u64; 32] {
+    let mut c0 = [0u32; 16];
+    let mut c1 = [0u32; 16];
+    let mut c2 = [0u32; 16];
+    let mut c3 = [0u32; 16];
+    c0.copy_from_slice(&coeffs[0..16]);
+    c1.copy_from_slice(&coeffs[16..32]);
+    c2.copy_from_slice(&coeffs[32..48]);
+    c3.copy_from_slice(&coeffs[48..64]);
+    let p0 = transpose_16x32(&c0);
+    let p1 = transpose_16x32(&c1);
+    let p2 = transpose_16x32(&c2);
+    let p3 = transpose_16x32(&c3);
+    core::array::from_fn(|p| {
+        u64::from(p0[p])
+            | (u64::from(p1[p]) << 16)
+            | (u64::from(p2[p]) << 32)
+            | (u64::from(p3[p]) << 48)
+    })
+}
+
+#[inline]
+fn transpose_32x64_into(planes: &[u64; 32], out: &mut [u32]) {
+    let p0: [u16; 32] = core::array::from_fn(|p| planes[p] as u16);
+    let p1: [u16; 32] = core::array::from_fn(|p| (planes[p] >> 16) as u16);
+    let p2: [u16; 32] = core::array::from_fn(|p| (planes[p] >> 32) as u16);
+    let p3: [u16; 32] = core::array::from_fn(|p| (planes[p] >> 48) as u16);
+    out[0..16].copy_from_slice(&transpose_32x16(&p0));
+    out[16..32].copy_from_slice(&transpose_32x16(&p1));
+    out[32..48].copy_from_slice(&transpose_32x16(&p2));
+    out[48..64].copy_from_slice(&transpose_32x16(&p3));
+}
+
+#[inline]
+fn pack_planes_32<const N: usize>(coefficients: &[u32; N]) -> [u64; 32] {
+    if N == BLOCK_LEN {
+        let mut c16 = [0u32; BLOCK_LEN];
+        c16.copy_from_slice(coefficients);
+        transpose_16x32(&c16).map(u64::from)
+    } else if N == BLOCK_3D_LEN {
+        transpose_64x32_slice(coefficients)
+    } else {
+        core::array::from_fn(|p| extract_bit_plane_32(coefficients, p as u32))
+    }
+}
+
+#[inline]
+fn unpack_planes_32<const N: usize>(planes64: &[u64; 32], lowest: u32) -> [u32; N] {
+    let mut coefficients = [0u32; N];
+    if N == BLOCK_LEN {
+        let planes16 = planes64.map(|p| p as u16);
+        coefficients.copy_from_slice(&transpose_32x16(&planes16));
+    } else if N == BLOCK_3D_LEN {
+        transpose_32x64_into(planes64, &mut coefficients);
+    } else {
+        for p in lowest..INT_PRECISION_32 {
+            deposit_bit_plane_32(&mut coefficients, p, planes64[p as usize]);
+        }
+    }
+    coefficients
+}
+
+/// Transposes 256 `u32` coefficients (`Block4d`) into 32 256-bit planes (`[[u64; 4]; 32]`).
+#[inline]
+fn transpose_256x32(coeffs: &[u32; BLOCK_4D_LEN]) -> [[u64; 4]; 32] {
+    let w0 = transpose_64x32_slice(&coeffs[0..64]);
+    let w1 = transpose_64x32_slice(&coeffs[64..128]);
+    let w2 = transpose_64x32_slice(&coeffs[128..192]);
+    let w3 = transpose_64x32_slice(&coeffs[192..256]);
+    core::array::from_fn(|p| [w0[p], w1[p], w2[p], w3[p]])
+}
+
+/// Transposes 32 256-bit planes (`[[u64; 4]; 32]`) back into 256 `u32` coefficients.
+#[inline]
+fn transpose_32x256(planes: &[[u64; 4]; 32]) -> [u32; BLOCK_4D_LEN] {
+    let w0: [u64; 32] = core::array::from_fn(|p| planes[p][0]);
+    let w1: [u64; 32] = core::array::from_fn(|p| planes[p][1]);
+    let w2: [u64; 32] = core::array::from_fn(|p| planes[p][2]);
+    let w3: [u64; 32] = core::array::from_fn(|p| planes[p][3]);
+    let mut coeffs = [0u32; BLOCK_4D_LEN];
+    transpose_32x64_into(&w0, &mut coeffs[0..64]);
+    transpose_32x64_into(&w1, &mut coeffs[64..128]);
+    transpose_32x64_into(&w2, &mut coeffs[128..192]);
+    transpose_32x64_into(&w3, &mut coeffs[192..256]);
+    coeffs
+}
+
 /// Transposes 16 `u64` coefficients into 64 bit planes via two SWAR 16x32 halves.
 #[inline]
 fn transpose_16x64(coeffs: &[u64; 16]) -> [u64; 64] {
@@ -1429,6 +2543,53 @@ fn transpose_64x16(planes: &[u64; 64]) -> [u64; 16] {
 }
 
 #[inline]
+fn pack_planes_64<const N: usize>(coefficients: &[u64; N]) -> [u64; 64] {
+    if N == BLOCK_LEN {
+        let mut c16 = [0u64; BLOCK_LEN];
+        c16.copy_from_slice(coefficients);
+        transpose_16x64(&c16)
+    } else if N == BLOCK_3D_LEN {
+        let mut c0 = [0u64; 16];
+        let mut c1 = [0u64; 16];
+        let mut c2 = [0u64; 16];
+        let mut c3 = [0u64; 16];
+        c0.copy_from_slice(&coefficients[0..16]);
+        c1.copy_from_slice(&coefficients[16..32]);
+        c2.copy_from_slice(&coefficients[32..48]);
+        c3.copy_from_slice(&coefficients[48..64]);
+        let p0 = transpose_16x64(&c0);
+        let p1 = transpose_16x64(&c1);
+        let p2 = transpose_16x64(&c2);
+        let p3 = transpose_16x64(&c3);
+        core::array::from_fn(|p| p0[p] | (p1[p] << 16) | (p2[p] << 32) | (p3[p] << 48))
+    } else {
+        core::array::from_fn(|p| extract_bit_plane_64(coefficients, p as u32))
+    }
+}
+
+#[inline]
+fn unpack_planes_64<const N: usize>(planes64: &[u64; 64], lowest: u32) -> [u64; N] {
+    let mut coefficients = [0u64; N];
+    if N == BLOCK_LEN {
+        coefficients.copy_from_slice(&transpose_64x16(planes64));
+    } else if N == BLOCK_3D_LEN {
+        let p0: [u64; 64] = core::array::from_fn(|p| planes64[p] & 0xffff);
+        let p1: [u64; 64] = core::array::from_fn(|p| (planes64[p] >> 16) & 0xffff);
+        let p2: [u64; 64] = core::array::from_fn(|p| (planes64[p] >> 32) & 0xffff);
+        let p3: [u64; 64] = core::array::from_fn(|p| (planes64[p] >> 48) & 0xffff);
+        coefficients[0..16].copy_from_slice(&transpose_64x16(&p0));
+        coefficients[16..32].copy_from_slice(&transpose_64x16(&p1));
+        coefficients[32..48].copy_from_slice(&transpose_64x16(&p2));
+        coefficients[48..64].copy_from_slice(&transpose_64x16(&p3));
+    } else {
+        for p in lowest..INT_PRECISION_64 {
+            deposit_bit_plane_64(&mut coefficients, p, planes64[p as usize]);
+        }
+    }
+    coefficients
+}
+
+#[inline]
 fn extract_bit_plane_32<const N: usize>(coefficients: &[u32; N], plane: u32) -> u64 {
     coefficients
         .iter()
@@ -1448,8 +2609,26 @@ fn deposit_bit_plane_32<const N: usize>(coefficients: &mut [u32; N], plane: u32,
     }
 }
 
+#[inline]
+fn extract_bit_plane_64<const N: usize>(coefficients: &[u64; N], plane: u32) -> u64 {
+    coefficients
+        .iter()
+        .enumerate()
+        .fold(0, |bits, (i, &value)| bits | (((value >> plane) & 1) << i))
+}
+
+#[inline]
+fn deposit_bit_plane_64<const N: usize>(coefficients: &mut [u64; N], plane: u32, mut bits: u64) {
+    let mut i = 0;
+    while bits != 0 {
+        coefficients[i] |= (bits & 1) << plane;
+        bits >>= 1;
+        i += 1;
+    }
+}
+
 // ============================================================================
-// Embedded bit-plane run-coding (`trailing_zeros()` accelerated)
+// Embedded bit-plane run-coding (`len <= 64`, `trailing_zeros()` accelerated)
 // ============================================================================
 
 /// Codes planes `[lowest..highest)` (from `highest - 1` down to `lowest`) with a `max_bits`
@@ -1597,6 +2776,199 @@ fn decode_plane_slice<R: BitRead>(
             significant += 1;
         }
         planes[plane as usize] = x;
+    }
+    (stream.read_position() - start) as u32
+}
+
+// ============================================================================
+// 256-coefficient 4D bit-plane run-coding (`[[u64; 4]; 32]`)
+// ============================================================================
+
+#[inline]
+fn write_plane_prefix_256<W: BitWrite>(stream: &mut W, p: &[u64; 4], mut count: u32) {
+    let mut w = 0;
+    while count >= 64 {
+        stream.write_bits(p[w], 64);
+        w += 1;
+        count -= 64;
+    }
+    if count > 0 {
+        stream.write_bits(p[w] & ((1u64 << count) - 1), count);
+    }
+}
+
+#[inline]
+fn read_plane_prefix_256<R: BitRead>(stream: &mut R, p: &mut [u64; 4], mut count: u32) {
+    let mut w = 0;
+    while count >= 64 {
+        p[w] = stream.read_bits(64);
+        w += 1;
+        count -= 64;
+    }
+    if count > 0 {
+        p[w] = stream.read_bits(count);
+    }
+}
+
+#[inline]
+fn next_set_bit_256(p: &[u64; 4], from: u32) -> Option<u32> {
+    let w0 = (from >> 6) as usize;
+    let shift = from & 63;
+    let first = p[w0] >> shift;
+    if first != 0 {
+        return Some(from + first.trailing_zeros());
+    }
+    for (idx, &word) in p.iter().enumerate().skip(w0 + 1) {
+        if word != 0 {
+            return Some((idx as u32) * 64 + word.trailing_zeros());
+        }
+    }
+    None
+}
+
+fn encode_planes_256_limited<W: BitWrite>(
+    stream: &mut W,
+    max_bits: u32,
+    lowest: u32,
+    highest: u32,
+    planes: &[[u64; 4]],
+) -> u32 {
+    let mut bits = max_bits;
+    let mut significant = 0u32;
+    for plane in (lowest..highest).rev() {
+        if bits == 0 {
+            break;
+        }
+        let p = &planes[plane as usize];
+        let verbatim = significant.min(bits);
+        bits -= verbatim;
+        write_plane_prefix_256(stream, p, verbatim);
+
+        while bits != 0 && significant < 256 {
+            bits -= 1;
+            let Some(pos) = next_set_bit_256(p, significant) else {
+                stream.write_bit(false);
+                break;
+            };
+            let k = pos - significant;
+            if pos == 255 {
+                let zeros = k.min(bits);
+                bits -= zeros;
+                stream.write_bit(true);
+                if zeros > 0 {
+                    stream.pad(zeros);
+                }
+                significant += 1 + zeros;
+                break;
+            }
+            if bits > k {
+                bits -= k + 1;
+                stream.write_bit(true);
+                if k > 0 {
+                    stream.pad(k);
+                }
+                stream.write_bit(true);
+                significant = pos + 1;
+            } else {
+                stream.write_bit(true);
+                if bits > 0 {
+                    stream.pad(bits);
+                }
+                bits = 0;
+                break;
+            }
+        }
+    }
+    max_bits - bits
+}
+
+fn encode_planes_256<W: BitWrite>(
+    stream: &mut W,
+    lowest: u32,
+    highest: u32,
+    planes: &[[u64; 4]],
+) -> u32 {
+    let start = stream.write_position();
+    let mut significant = 0u32;
+    for plane in (lowest..highest).rev() {
+        let p = &planes[plane as usize];
+        write_plane_prefix_256(stream, p, significant);
+        while significant < 256 {
+            let Some(pos) = next_set_bit_256(p, significant) else {
+                stream.write_bit(false);
+                break;
+            };
+            let k = pos - significant;
+            stream.write_bit(true);
+            if k > 0 {
+                stream.pad(k);
+            }
+            if pos == 255 {
+                significant = 256;
+                break;
+            }
+            stream.write_bit(true);
+            significant = pos + 1;
+        }
+    }
+    (stream.write_position() - start) as u32
+}
+
+fn decode_planes_256_limited<R: BitRead>(
+    stream: &mut R,
+    max_bits: u32,
+    lowest: u32,
+    highest: u32,
+    planes: &mut [[u64; 4]],
+) -> u32 {
+    let mut bits = max_bits;
+    let mut significant = 0u32;
+    for plane in (lowest..highest).rev() {
+        if bits == 0 {
+            break;
+        }
+        let verbatim = significant.min(bits);
+        bits -= verbatim;
+        let p = &mut planes[plane as usize];
+        read_plane_prefix_256(stream, p, verbatim);
+
+        while bits != 0 && significant < 256 {
+            bits -= 1;
+            if !stream.read_bit() {
+                break;
+            }
+            while bits != 0 && significant < 255 {
+                bits -= 1;
+                if stream.read_bit() {
+                    break;
+                }
+                significant += 1;
+            }
+            p[(significant >> 6) as usize] |= 1u64 << (significant & 63);
+            significant += 1;
+        }
+    }
+    max_bits - bits
+}
+
+fn decode_planes_256<R: BitRead>(
+    stream: &mut R,
+    lowest: u32,
+    highest: u32,
+    planes: &mut [[u64; 4]],
+) -> u32 {
+    let start = stream.read_position();
+    let mut significant = 0u32;
+    for plane in (lowest..highest).rev() {
+        let p = &mut planes[plane as usize];
+        read_plane_prefix_256(stream, p, significant);
+        while significant < 256 && stream.read_bit() {
+            while significant < 255 && !stream.read_bit() {
+                significant += 1;
+            }
+            p[(significant >> 6) as usize] |= 1u64 << (significant & 63);
+            significant += 1;
+        }
     }
     (stream.read_position() - start) as u32
 }

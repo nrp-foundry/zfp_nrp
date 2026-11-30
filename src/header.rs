@@ -1,7 +1,7 @@
 //! ZFP full stream headers (`ZFP_HEADER_FULL`): 24-bit `'z'`, `'f'`, `'p'` magic + 8-bit
 //! codec version + 52-bit field metadata + 12-bit short or 64-bit long mode parameters.
 
-use crate::bitstream::BitRead;
+use crate::bitstream::{BitRead, BitWrite};
 use crate::{
     BitReader, BitStream, Error, MAX_BITS, MAX_PRECISION, MIN_BITS, MIN_EXPONENT, Settings,
 };
@@ -156,6 +156,13 @@ impl Header {
 /// Returns [`Error::InvalidHeader`] if `header.dimensions` contains a zero or out-of-range
 /// extent, or if `header.settings` cannot be encoded in zfp's mode representation.
 pub fn write_header(stream: &mut BitStream, header: &Header) -> Result<usize, Error> {
+    write_header_to(stream, header)
+}
+
+pub(crate) fn write_header_to<W: BitWrite>(
+    stream: &mut W,
+    header: &Header,
+) -> Result<usize, Error> {
     let meta = encode_metadata(header.scalar_type, header.dimensions)?;
     let (mode_low12, mode_high52) = encode_mode(&header.settings)?;
 

@@ -1,15 +1,19 @@
 [package]
 name = "zfp_nrp"
-description = "ZFP block and field compression (1D/2D/3D f32, 2D f64, reversible and headers) in pure, safe Rust, bit-identical to zfp."
-version = "0.3.0"
+description = "ZFP 1D-4D floating-point and integer block and field compression in pure, safe no_std Rust, bit-identical to zfp."
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 license = "BSD-3-Clause"
-repository = "https://github.com/OctoKeights/zfp_nrp"
+repository = "https://github.com/nrp-foundry/zfp_nrp"
 readme = "README.md"
 keywords = ["zfp", "compression", "floating-point", "lossy", "hdr"]
 categories = ["compression", "no-std"]
-exclude = [".github/", "compare/", "clippy.toml", "rust-toolchain.toml"]
+exclude = [".github/", "compare/", "clippy.toml", "rust-toolchain.toml", "fuzz/"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 
@@ -20,6 +24,7 @@ opt-level = 2
 # No unsafe code in the library, its tests, examples or benchmarks.
 unsafe_code = "forbid"
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
