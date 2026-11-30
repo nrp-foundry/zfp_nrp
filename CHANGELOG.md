@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+- **More block shapes and types, and 3D fields.** Added 4D `f32` (`Block4d`), 1D and 3D `f64`
+  (`BlockDouble1d`, `BlockDouble3d`), 1D to 3D `i32` (`BlockInt1d`, `BlockInt2d`,
+  `BlockInt3d`) and 2D `i64` (`BlockLong2d`) block coders, strided 3D field compression
+  (`compress_field_3d`, `decompress_field_3d`) with `.zfp` header variants, and
+  `max_stream_len_3d` / `max_stream_len_4d`. Added the `volume_3d` example. Existing output
+  is unchanged.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/zfp_nrp>.
+
 ## 0.3.0
 
 - **1D/3D/`f64` block coders, reversible mode, `.zfp` headers and 2D field helpers.** Added 1D
@@ -56,5 +71,5 @@
 ## 0.1.0
 
 - First release: the zfp block coder, moved out of
-  [rustbcx](https://github.com/OctoKeights/rustbcx), where it was private to the tinyexr
+  [rustbcx](https://github.com/nrp-foundry/rustbcx), where it was private to the tinyexr
   port.

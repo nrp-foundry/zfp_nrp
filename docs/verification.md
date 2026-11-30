@@ -37,7 +37,7 @@ they produce:
 | clang | 400,000 | 7.7 million | Identical |
 
 zfp_nrp is also the coder behind tinyexr's ZFP compression in
-[tinyexr_nrp](https://github.com/OctoKeights/tinyexr_nrp), which is compared there with
+[tinyexr_nrp](https://github.com/nrp-foundry/tinyexr_nrp), which is compared there with
 tinyexr built against zfp.
 
 ## Tests
